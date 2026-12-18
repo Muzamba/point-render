@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_debug_printf : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Imagem de input em HDR
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D inputHDR;
+
+// Output na swapchain B8G8R8A8
+layout(set = 0, binding = 1) uniform writeonly image2D swapchainImage;
+
+layout(push_constant) uniform PostProcessData {
+    float exposure;
+    float contrast;
+    float gamma;
+    uint renderFlags;
+    uint debugMode;
+} post;
+
+const uint FLAG_TONE_MAPPING     = 1u << 9u;
+const uint FLAG_GAMMA_CORRECTION = 1u << 10u;
+
+// ACES Filmic Tone Mapping
+vec3 ACESFilm(vec3 x) {
+    float a = 2.51;
+    float b = 0.03;
+    float c = 2.43;
+    float d = 0.59;
+    float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(swapchainImage);
+    ivec2 inSize = imageSize(inputHDR);
+    
+    // Proteção para threads que caírem fora dos limites da swapchain
+    if (texelCoord.x >= outSize.x || texelCoord.y >= outSize.y) {
+        return;
+    }
+
+    // Mapeia coordenada preservando a proporção (aspect ratio)
+    ivec2 srcCoord;
+    if (inSize == outSize) {
+        srcCoord = texelCoord;
+    } else {
+        float scaleX = float(outSize.x) / float(max(inSize.x, 1));
+        float scaleY = float(outSize.y) / float(max(inSize.y, 1));
+        float scale = min(scaleX, scaleY);
+
+        vec2 drawnSize = vec2(inSize) * scale;
+        vec2 offset = (vec2(outSize) - drawnSize) * 0.5;
+        vec2 localPos = (vec2(texelCoord) + 0.5 - offset) / scale;
+
+        if (localPos.x < 0.0 || localPos.x >= float(inSize.x) || localPos.y < 0.0 || localPos.y >= float(inSize.y)) {
+            imageStore(swapchainImage, texelCoord, vec4(0.01, 0.01, 0.015, 1.0));
+            return;
+        }
+        srcCoord = clamp(ivec2(localPos), ivec2(0), inSize - ivec2(1));
+    }
+
+    vec4 colorHDR = imageLoad(inputHDR, srcCoord);
+    vec3 color = colorHDR.rgb;
+
+    if (post.debugMode == 0u) {
+        if ((post.renderFlags & FLAG_TONE_MAPPING) != 0u) {
+            color = color * post.exposure;
+            color = ACESFilm(color);
+            color = clamp(pow(color, vec3(post.contrast)), 0.0, 1.0);
+        } else {
+            // Sem tone mapping: exposição linear com clipping em 1.0
+            color = clamp(color * post.exposure * 2.4, 0.0, 1.0);
+        }
+
+        if ((post.renderFlags & FLAG_GAMMA_CORRECTION) != 0u) {
+            color = pow(color, vec3(1.0 / post.gamma));
+        }
+    } else {
+        color = clamp(color, 0.0, 1.0);
+    }
+
+    imageStore(swapchainImage, texelCoord, vec4(color, 1.0));
+}

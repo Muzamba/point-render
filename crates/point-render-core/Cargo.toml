@@ -1,0 +1,52 @@
+[package]
+name = "point-render-core"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+
+[dependencies]
+point-render-data = { path = "../point-render-data" }
+ash = { workspace = true }
+glam = { workspace = true }
+raw-window-handle = { workspace = true }
+anyhow = { workspace = true }
+gpu-allocator = { version = "0.28.0" }
+ash-window = "0.13.0"
+bytemuck = { workspace = true }
+winit = { workspace = true }
+egui = "0.33.3"
+egui-winit = "0.33.3"
+egui-ash-renderer = { version = "0.11.0", features = [
+  "dynamic-rendering",
+  "gpu-allocator",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[build-dependencies]
+shaderc = "0.10.1"
+glob = "0.3.3"
+
+
+[features]
+default = ["debug_layers"]
+
+debug_layers = []
+
+
+[profile.dev]
+opt-level = 0
+debug = true
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+
+[profile.release]
+opt-level = 3
+debug = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none"

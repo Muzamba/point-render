@@ -1,0 +1,53 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Vulkan e shaders (compilados no build)
+*.spv
+*.spv.json
+pipeline_cache.bin
+
+# Imagens e modelos 3D
+*.png
+*.jpg
+*.bmp
+*.tga
+*.exr
+*.ply
+!assets/arvore.ply
+!assets/Dragon.ply
+!assets/floor.ply
+!assets/flores.ply
+!assets/loot.ply
+!assets/resultado_aumentado_4_4_color.ply
+!assets/thai3.2.ply
+!assets/thai3.ply
+!assets/thaidancer.ply
+*.pcd
+*.las
+*.laz
+*.obj
+*.gltf
+*.glb
+
+# Logs e profiling
+*.log
+trace.json
+flamegraph.svg
+perf.data
+perf.data.old
+
+# Editores e sistema
+*.swp
+*.swo
+*~
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.DS_Store
+Thumbs.db
+CMakeFiles/
+CMakeCache.txt

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Ariel Batista da Silva <batistariel98@gmail.com>"]
+repository = "https://github.com/Muzamba/point-render"
+
+[workspace.dependencies]
+winit = { version = "0.30.12" }
+ash = { version = "0.38.0", features = [] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+glam = { version = "0.31.0", features = ["bytemuck"] }
+raw-window-handle = { version = "0.6.2" }
+anyhow = { version = "1.0.100" }
+bytemuck = { version = "1.25.0", features = ["derive"] }

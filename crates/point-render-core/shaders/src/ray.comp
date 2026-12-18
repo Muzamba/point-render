@@ -1,0 +1,1024 @@
+#version 450
+#extension GL_EXT_debug_printf : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform CameraPush {
+    mat4 viewInverse;
+    mat4 projInverse;
+    mat4 prevViewProj;
+    uint frameCount;
+    uint lightMoved;
+    uint renderFlags;
+    uint debugMode;
+    uint maxOctreeDepth;
+    uint maxBounces;
+    uvec2 extraPad;
+} cam;
+
+const uint FLAG_VOXEL_INFLATION       = 1u << 0u;
+const uint FLAG_SMOOTH_NORMALS        = 1u << 1u;
+const uint FLAG_SHADOW_TERMINATOR_FIX = 1u << 2u;
+const uint FLAG_DIFFUSE               = 1u << 3u;
+const uint FLAG_SPECULAR              = 1u << 4u;
+const uint FLAG_SHADOWS               = 1u << 5u;
+const uint FLAG_SOFT_SHADOWS          = 1u << 6u;
+const uint FLAG_REFLECTIONS           = 1u << 7u;
+const uint FLAG_TAA                   = 1u << 8u;
+const uint FLAG_TONE_MAPPING          = 1u << 9u;
+const uint FLAG_GAMMA_CORRECTION      = 1u << 10u;
+const uint FLAG_SHOW_BBOX             = 1u << 11u;
+const uint FLAG_SHOW_FLOOR            = 1u << 12u;
+const uint FLAG_SHOW_LIGHTS           = 1u << 13u;
+const uint FLAG_SHOW_FIBONACCI        = 1u << 14u;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D outputImage;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D historyImage;
+
+// Estruturas
+struct GpuNode {
+  uint firstChildIndex;
+  uint pointCount;
+  uint pointStart;
+  uint padding;
+};
+
+layout(std430, binding = 1) readonly buffer NodeBuffer {
+  GpuNode nodes[];
+} nodeBuffer;
+
+struct McvData {
+  float r_t;
+  float g_t;
+  float b_t;
+
+  float r_a;
+  float g_a;
+  float b_a;
+
+  float d;
+};
+
+struct Point {
+  vec4 position;
+  McvData mcv_data;
+};
+
+layout(std430, binding = 2) readonly buffer PointBuffer {
+  Point points[];
+} pointBuffer;
+
+struct Light {
+  vec4 position; // xyz = position, w = radius/size
+  vec4 color;    // xyz = color, w = power
+};
+
+layout(std430, binding = 3) readonly buffer LightBuffer {
+  Light lights[];
+} lightBuffer;
+
+struct CloudMeta {
+    uint rootNodeIndex;
+    float fullSize;
+    float specular;
+    float shininess;
+    
+    vec4 center;
+    float ambient;
+    uint pointOffset;
+    uint pointCount;
+    float opacity;
+    float ior;
+    uint isGlass;
+    uint maxDepth;
+    uint doubleSided;
+};
+
+layout(std430, binding = 4) readonly buffer MetaBuffer {
+    CloudMeta clouds[];
+} metaBuffer;
+
+
+
+// Funções matemáticas
+
+// Interseção raio vs AABB (slab method) usando inverso da direção.
+// Retorna vec2(tNear, tFar); se tNear > tFar, não há interseção.
+vec2 intersectAABBFast(vec3 ro, vec3 invRd, vec3 boxMin, vec3 boxMax) {
+    vec3 t0 = (boxMin - ro) * invRd;
+    vec3 t1 = (boxMax - ro) * invRd;
+    vec3 tMin = min(t0, t1);
+    vec3 tMax = max(t0, t1);
+    float tNear = max(max(tMin.x, tMin.y), tMin.z);
+    float tFar = min(min(tMax.x, tMax.y), tMax.z);
+    return vec2(tNear, tFar);
+}
+
+// Normal geométrica da face atingida do voxel
+vec3 getBoxNormal(vec3 hitPoint, vec3 boxCenter, vec3 boxSize) {
+    vec3 p = hitPoint - boxCenter;
+    vec3 d = abs(p) / max(boxSize * 0.5, vec3(1e-6));
+    if (d.x >= d.y && d.x >= d.z) {
+        return vec3(p.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0);
+    } else if (d.y >= d.z) {
+        return vec3(0.0, p.y >= 0.0 ? 1.0 : -1.0, 0.0);
+    } else {
+        return vec3(0.0, 0.0, p.z >= 0.0 ? 1.0 : -1.0);
+    }
+}
+
+vec2 getBoxUV(vec3 hitPoint, vec3 boxCenter, float fullSize, vec3 normal) {
+    // 1. Pega a posição local relativa ao centro do cubo
+    vec3 localPos = hitPoint - boxCenter;
+    
+    // 2. Normaliza para o intervalo [-0.5, 0.5] dividindo pelo tamanho total
+    vec3 normPos = localPos / fullSize;
+
+    // 3. Projeta baseado na normal (Planar Mapping)
+    vec2 uv = vec2(0.0);
+    
+    if (abs(normal.x) > 0.5) {
+        // Face Lateral (X): Usa Y e Z
+        uv = normPos.zy; 
+        // Correção para não espelhar dependendo do lado
+        if (normal.x > 0.0) uv.x = -uv.x; 
+    } 
+    else if (abs(normal.y) > 0.5) {
+        // Face Cima/Baixo (Y): Usa X e Z
+        uv = normPos.xz;
+    } 
+    else {
+        // Face Frente/Trás (Z): Usa X e Y
+        uv = normPos.xy;
+        if (normal.z < 0.0) uv.x = -uv.x;
+    }
+
+    // 4. Transforma de [-0.5, 0.5] para [0.0, 1.0]
+    return uv + 0.5;
+}
+
+uint pcgHash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint rngState) {
+    rngState = pcgHash(rngState);
+    return float(rngState) * (1.0 / 4294967296.0);
+}
+
+vec3 sampleUniformBall(inout uint rngState, float radius) {
+    float u1 = rand01(rngState);
+    float u2 = rand01(rngState);
+    float u3 = rand01(rngState);
+    float z = 2.0 * u1 - 1.0;
+    float phi = 6.28318530718 * u2;
+    float sinTheta = sqrt(max(1.0 - z * z, 0.0));
+    float r = pow(u3, 0.33333333) * radius;
+    return vec3(sinTheta * cos(phi), sinTheta * sin(phi), z) * r;
+}
+
+
+// Pilha Manual (Simulando recursão)
+struct StackItem {
+  uint nodeIndex;
+  uint xy; // X (16 bits), Y (16 bits)
+  uint zl; // Z (16 bits), level (16 bits)
+};
+
+
+bool inShadow(vec3 ro, vec3 rd, vec3 invRd, float maxDist) {
+    float eps = 0.0005;
+
+    for (uint c = 0; c < metaBuffer.clouds.length(); c++) {
+        CloudMeta meta = metaBuffer.clouds[c];
+        if (meta.isGlass == 1u || meta.fullSize > 19.0) {
+            continue;
+        }
+        vec3 rootMin = meta.center.xyz - vec3(meta.fullSize * 0.5);
+        vec2 rootHit = intersectAABBFast(ro, invRd, rootMin, rootMin + vec3(meta.fullSize));
+        if (rootHit.x > rootHit.y || rootHit.y < 0.0 || rootHit.x > maxDist) continue;
+
+        float rootHalfSize = meta.fullSize * 0.5;
+
+        StackItem shadowStack[64];
+        int shadowStackPtr = 0;
+        shadowStack[shadowStackPtr++] = StackItem(meta.rootNodeIndex, 0u, 0u);
+
+        uint traversalMask = 0;
+        if (rd.x < 0.0) traversalMask |= 1;
+        if (rd.y < 0.0) traversalMask |= 2;
+        if (rd.z < 0.0) traversalMask |= 4;
+
+        uint effectiveMaxDepth = min(cam.maxOctreeDepth, max(meta.maxDepth, 1u));
+        float leafHalfAtLod = rootHalfSize / float(1u << effectiveMaxDepth);
+
+        while (shadowStackPtr > 0) {
+            StackItem item = shadowStack[--shadowStackPtr];
+            GpuNode node = nodeBuffer.nodes[item.nodeIndex];
+
+            uint itemX = item.xy & 0xFFFFu;
+            uint itemY = item.xy >> 16u;
+            uint itemZ = item.zl & 0xFFFFu;
+            uint itemLevel = item.zl >> 16u;
+            
+            float itemHalfSize = rootHalfSize / float(1u << itemLevel);
+            float itemFullSize = itemHalfSize * 2.0;
+            vec3 itemCenter = rootMin + vec3(float(itemX), float(itemY), float(itemZ)) * itemFullSize + itemHalfSize;
+
+            // É FOLHA ou atingiu a profundidade máxima do LOD?
+            bool isLeaf = (node.firstChildIndex == 0xFFFFFFFF);
+            if (isLeaf || itemLevel >= cam.maxOctreeDepth) {
+                if (node.pointCount > 0) {
+                    float inflation = ((cam.renderFlags & FLAG_VOXEL_INFLATION) != 0u) ? 2.0 : 1.0;
+                    float inflatedHalfSize = itemHalfSize * inflation;
+                    vec3 boxMin = itemCenter - inflatedHalfSize - eps;
+                    vec3 boxMax = itemCenter + inflatedHalfSize + eps;
+                    vec2 tBox = intersectAABBFast(ro, invRd, boxMin, boxMax);
+                    
+                    // Se o raio bateu num voxel e ele está antes da luz -> TEM SOMBRA
+                    if (tBox.x <= tBox.y && tBox.y > 0.001 && tBox.x < maxDist) {
+                        return true; 
+                    }
+                }
+                continue;
+            }
+
+            // É NÓ INTERNO
+            float quarterSize = itemHalfSize * 0.5;
+            uint nextLevel = itemLevel + 1u;
+
+            for (int i = 7; i >= 0; i--) {
+                uint idx = uint(i) ^ traversalMask;
+                uint childNodeIdx = node.firstChildIndex + idx;
+                GpuNode childNode = nodeBuffer.nodes[childNodeIdx];
+                if (childNode.pointCount == 0u) {
+                    continue;
+                }
+                vec3 childCenter = itemCenter;
+                uint cX = (itemX << 1) | (idx & 1u);
+                uint cY = (itemY << 1) | ((idx >> 1u) & 1u);
+                uint cZ = (itemZ << 1) | ((idx >> 2u) & 1u);
+                
+                childCenter.x += ((idx & 1u) != 0u) ? quarterSize : -quarterSize;
+                childCenter.y += ((idx & 2) != 0) ? quarterSize : -quarterSize;
+                childCenter.z += ((idx & 4) != 0) ? quarterSize : -quarterSize;
+
+                float inflationMargin = ((cam.renderFlags & FLAG_VOXEL_INFLATION) != 0u)
+                    ? ((childNode.firstChildIndex == 0xFFFFFFFFu) ? quarterSize : leafHalfAtLod)
+                    : 0.0;
+                vec3 childMin = childCenter - quarterSize - inflationMargin - eps;
+                vec3 childMax = childCenter + quarterSize + inflationMargin + eps;
+
+                vec2 hit = intersectAABBFast(ro, invRd, childMin, childMax);
+                if(hit.x <= hit.y && hit.y >= 0.0 && hit.x < maxDist) {
+                    if(shadowStackPtr < 64) {
+                        uint cXY = cX | (cY << 16u);
+                        uint cZL = cZ | (nextLevel << 16u);
+                        shadowStack[shadowStackPtr++] = StackItem(childNodeIdx, cXY, cZL);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Programa principal
+
+void main() {
+    float eps = 0.0005;
+    // Coordenadas do pixel atual (x, y)
+    ivec2 pixel_coords = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = imageSize(outputImage);
+
+    // Se o pixel estiver fora da tela, desiste
+    if (pixel_coords.x >= dims.x || pixel_coords.y >= dims.y) return;
+
+    // --- MODO DEBUG 1: Teste Inicial de Compute Shader (Grid Xadrez UV) ---
+    if (cam.debugMode == 1u) {
+        int square_size = 30;
+        bool is_color = ((pixel_coords.x / square_size) + (pixel_coords.y / square_size)) % 2 == 0;
+        float r = float(pixel_coords.x) / float(dims.x);
+        float g = float(pixel_coords.y) / float(dims.y);
+        vec4 gridColor = is_color ? vec4(r, g, 0.15, 1.0) : vec4(0.03, 0.03, 0.04, 1.0);
+        imageStore(outputImage, pixel_coords, gridColor);
+        return;
+    }
+
+    uint rngState = pcgHash(uint(pixel_coords.x) * 1973u ^ uint(pixel_coords.y) * 9277u ^ cam.frameCount * 26699u);
+
+    // --- A. GERAR O RAIO (Camera Ray Generation) ---
+    // Sub-pixel jitter para acumulação temporal (TAA)
+    vec2 jitter = vec2(0.0);
+    if ((cam.renderFlags & FLAG_TAA) != 0u && cam.debugMode == 0u) {
+        jitter = vec2(
+            rand01(rngState) - 0.5,
+            rand01(rngState) - 0.5
+        ) / vec2(dims);
+    }
+
+    // Transforma pixel (0..W, 0..H) para coordenadas UV (0..1)
+    vec2 uv = (vec2(pixel_coords) + 0.5) / vec2(dims) + jitter;
+    vec2 screen_ndc = uv * 2.0 - 1.0; // Device Coordinates (-1..1)
+
+    // Desprojeta o ponto da tela para o mundo 3D
+    vec4 target = cam.projInverse * vec4(screen_ndc, 1.0, 1.0);
+    vec3 rayDir = normalize((cam.viewInverse * vec4(normalize(target.xyz / target.w), 0.0)).xyz);
+    vec3 invRayDir = 1.0 / rayDir;
+    vec3 rayOrigin = vec3(cam.viewInverse[3]); // Posição da câmera é a coluna 3 da matriz
+
+    // --- B. SETUP DO PATH TRACING (BOUNCES) ---
+    vec3 colorAccum = vec3(0.0);
+    vec3 throughput = vec3(1.0);
+    float primaryDepth = 0.0;
+    vec3 primaryHitPos = vec3(0.0);
+    bool primaryHitValid = false;
+
+    int maxBounces = (cam.debugMode == 0u && (cam.renderFlags & FLAG_REFLECTIONS) != 0u)
+        ? int(max(cam.maxBounces, 1u))
+        : 1;
+    int glassBonusBounces = 0;
+    bool lastBounceWasGlass = false;
+
+    for (int bounce = 0; bounce < maxBounces + glassBonusBounces; bounce++) {
+        float closestHit = 1e30; // Z-Buffer infinito
+        vec3 hitNormal = vec3(0.0);
+        vec3 hitPos = vec3(0.0);
+        float hitSpecularStrength = 0.0;
+        uint hitIsGlass = 0;
+        float hitIor = 1.0;
+        float hitOpacity = 1.0;
+        float hitVoxelSize = 0.0;
+
+        // Calcula o Skybox baseado na altura (Y) do raio
+        float sky_t = clamp(0.5 * (rayDir.y + 1.0), 0.0, 1.0);
+        sky_t = pow(sky_t, 1.5); 
+        vec3 colorHorizon = vec3(0.02, 0.03, 0.05); 
+        vec3 colorZenith = vec3(0.01, 0.05, 0.15); 
+        vec4 finalColor = vec4(mix(colorHorizon, colorZenith, sky_t), 1.0);
+
+        // =======================================================
+        // DESENHANDO AS LUZES COMO ESFERAS
+        // =======================================================
+        if (cam.debugMode == 0u && (cam.renderFlags & FLAG_SHOW_LIGHTS) != 0u) {
+            for (uint i = 0; i < lightBuffer.lights.length(); i++) {
+                Light light = lightBuffer.lights[i];
+                vec3 lightPos = light.position.xyz; 
+                float lightRadius = light.position.w; 
+
+                vec3 oc = rayOrigin - lightPos;
+                float b = dot(oc, rayDir);
+                float c = dot(oc, oc) - (lightRadius * lightRadius);
+                float h = b * b - c;
+
+                if (h > 0.0) {
+                    float tSphere = -b - sqrt(h); 
+                    
+                    if (tSphere > 0.0 && tSphere < closestHit) {
+                        closestHit = tSphere; 
+                        vec3 bulbColor = light.color.xyz * light.color.w * 1.5; 
+                        finalColor = vec4(bulbColor, 1.0);
+                        hitSpecularStrength = 0.0;
+                        hitIsGlass = 0u;
+                    }
+                }
+            }
+        }
+        // =======================================================
+        // 10 câmeras distribuídas na esfera de Fibonacci
+        // =======================================================
+        if (bounce == 0 && (cam.renderFlags & FLAG_SHOW_FIBONACCI) != 0u) {
+            const float goldenRatio = 1.61803398875;
+            const float fibPi = 3.14159265359;
+            const uint numFibCams = 10u;
+            const float fibRadius = 1.65; // Raio visual ao redor do objeto para caber no enquadramento
+            const float camSphereRad = 0.065;
+
+            for (uint fi = 0u; fi < numFibCams; fi++) {
+                float theta = 2.0 * fibPi * float(fi) / goldenRatio;
+                float phi = acos(1.0 - 2.0 * (float(fi) + 0.5) / float(numFibCams));
+                vec3 dir = vec3(
+                    sin(phi) * cos(theta),
+                    sin(phi) * sin(theta),
+                    cos(phi)
+                );
+                vec3 fibCamPos = dir * fibRadius;
+
+                // 1. Esfera representando a câmera na distribuição de Fibonacci
+                vec3 oc = rayOrigin - fibCamPos;
+                float b = dot(oc, rayDir);
+                float c = dot(oc, oc) - (camSphereRad * camSphereRad);
+                float h = b * b - c;
+                if (h > 0.0) {
+                    float tSphere = -b - sqrt(h);
+                    if (tSphere > 0.0 && tSphere < closestHit) {
+                        closestHit = tSphere;
+                        vec3 pHit = rayOrigin + rayDir * tSphere;
+                        vec3 nSphere = normalize(pHit - fibCamPos);
+                        float rim = 0.4 + 0.6 * max(dot(nSphere, -rayDir), 0.0);
+                        vec3 camCol = mix(vec3(0.0, 0.85, 1.0), vec3(1.0, 0.75, 0.1), float(fi) / 9.0);
+                        finalColor = vec4(camCol * rim * 1.6, 1.0);
+                    }
+                }
+
+                // 2. Raio/Eixo de visão da câmera apontando para o centro (0,0,0)
+                vec3 segA = dir * 0.72;
+                vec3 segB = fibCamPos;
+                vec3 ba = segB - segA;
+                vec3 oa = rayOrigin - segA;
+                float baba = dot(ba, ba);
+                float bard = dot(ba, rayDir);
+                float baoa = dot(ba, oa);
+                float rdoa = dot(rayDir, oa);
+                float oaoa = dot(oa, oa);
+                float denom = baba - bard * bard;
+                if (abs(denom) > 1e-5) {
+                    float tLine = (baba * rdoa - bard * baoa) / denom;
+                    float sLine = clamp((baoa + tLine * bard) / baba, 0.0, 1.0);
+                    if (tLine > 0.0 && tLine < closestHit) {
+                        vec3 closestPtOnRay = rayOrigin + rayDir * tLine;
+                        vec3 closestPtOnSeg = segA + ba * sLine;
+                        float distSq = dot(closestPtOnRay - closestPtOnSeg, closestPtOnRay - closestPtOnSeg);
+                        if (distSq < 0.00012) {
+                            closestHit = tLine;
+                            finalColor = vec4(0.1, 0.9, 1.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        // =======================================================
+
+        // Definição do Mundo
+        int traversalSteps = 0;
+
+    for (uint c = 0; c < metaBuffer.clouds.length(); c++) {
+        CloudMeta meta = metaBuffer.clouds[c];
+
+        // Se o chão estiver desligado via flag, ou estivermos nos modos de análise estrutural da nuvem (Heatmap/Octree/Morton), ignora o chão
+        if (meta.fullSize > 19.0) {
+            if ((cam.renderFlags & FLAG_SHOW_FLOOR) == 0u || cam.debugMode == 5u || cam.debugMode == 7u || cam.debugMode == 8u) {
+                continue;
+            }
+        }
+
+        vec3 rootMin = meta.center.xyz - vec3(meta.fullSize * 0.5);
+        vec3 rootMax = rootMin + vec3(meta.fullSize);
+        vec2 rootHit = intersectAABBFast(rayOrigin, invRayDir, rootMin, rootMax);
+        
+        // Otimização: Se o raio não acerta nem a caixa do mundo, ignora
+        if (rootHit.x > rootHit.y || rootHit.y < 0.0 || rootHit.x > closestHit) {
+            continue;
+        }
+
+        // --- DEBUG: Desenhar contorno da bounding box (12 arestas da caixa) ---
+        if ((cam.renderFlags & FLAG_SHOW_BBOX) != 0u && meta.fullSize <= 19.0) {
+            float lineThickness = max(meta.fullSize * 0.012, 0.008);
+            vec3 boxCol = vec3(c == 0u ? 1.0 : 0.2, c == 1u ? 1.0 : 0.3, c >= 2u ? 1.0 : 0.2);
+
+            float tFront = max(rootHit.x, 0.0);
+            vec3 pFront = rayOrigin + rayDir * tFront;
+            vec3 dFront = min(abs(pFront - rootMin), abs(pFront - rootMax));
+            int nzFront = int(dFront.x < lineThickness) + int(dFront.y < lineThickness) + int(dFront.z < lineThickness);
+
+            if (nzFront >= 2 && tFront < closestHit) {
+                closestHit = tFront;
+                finalColor = vec4(boxCol, 1.0);
+                hitPos = pFront;
+                hitSpecularStrength = 0.0;
+                hitIsGlass = 0u;
+                continue;
+            }
+        }
+
+        float rootHalfSize = meta.fullSize * 0.5;
+        uint effectiveMaxDepth = min(cam.maxOctreeDepth, max(meta.maxDepth, 1u));
+        float leafHalfAtLod = rootHalfSize / float(1u << effectiveMaxDepth);
+
+        StackItem stack[64]; // Profundidade 10 requer até 64 entradas no pior caso
+        int stackPtr = 0;
+
+        // Empilha a Raiz (Level 0, X=0, Y=0, Z=0)
+        stack[stackPtr++] = StackItem(meta.rootNodeIndex, 0u, 0u);
+
+        // --- C. LOOP DE TRAVESSIA (Ray Traversal) ---
+        while (stackPtr > 0) {
+        if (meta.fullSize <= 19.0) {
+            traversalSteps++;
+        }
+        StackItem item = stack[--stackPtr];
+        GpuNode node = nodeBuffer.nodes[item.nodeIndex];
+
+        uint itemX = item.xy & 0xFFFFu;
+        uint itemY = item.xy >> 16u;
+        uint itemZ = item.zl & 0xFFFFu;
+        uint itemLevel = item.zl >> 16u;
+        
+        float itemHalfSize = rootHalfSize / float(1u << itemLevel);
+        float itemFullSize = itemHalfSize * 2.0;
+        vec3 itemCenter = rootMin + vec3(float(itemX), float(itemY), float(itemZ)) * itemFullSize + itemHalfSize;
+
+        // É FOLHA ou atingiu a profundidade máxima definida para o LOD da Octree?
+        bool isLeaf = (node.firstChildIndex == 0xFFFFFFFF);
+        if (isLeaf || itemLevel >= cam.maxOctreeDepth) {
+            // Se o nó tem pontos, desenha o Voxel
+            if (node.pointCount > 0) {
+                float inflation;
+                if (meta.fullSize > 19.0) {
+                    inflation = 1.5;
+                } else if ((cam.renderFlags & FLAG_VOXEL_INFLATION) != 0u) {
+                    inflation = 2.0;
+                } else {
+                    inflation = 1.0;
+                }
+                float inflatedHalfSize = itemHalfSize * inflation;
+                vec3 boxMin = itemCenter - inflatedHalfSize - eps;
+                vec3 boxMax = itemCenter + inflatedHalfSize + eps;
+                vec2 tBox = intersectAABBFast(rayOrigin, invRayDir, boxMin, boxMax);
+
+                float hitDist = max(tBox.x, 0.0);
+                bool validHit = (bounce == 0) ? (tBox.y > 0.0) : (tBox.x > 0.0005);
+                // Se acertou e está mais perto que o anterior
+                if (tBox.x <= tBox.y && validHit && hitDist < closestHit) {
+                    closestHit = hitDist;
+                    hitPos = rayOrigin + rayDir * closestHit;
+
+                    // Tamanho total do cubo atual
+                    float fullSize = inflatedHalfSize * 2.0;
+                    vec3 geo_normal = getBoxNormal(hitPos, itemCenter, vec3(fullSize));
+
+                    uint sampleCount = min(node.pointCount, 8u);
+                    vec3 avgAlbedo = vec3(0.0);
+                    vec3 avgNormal = vec3(0.0);
+                    for (uint si = 0u; si < sampleCount; si++) {
+                        uint ptIdx = node.pointStart + (si * node.pointCount) / sampleCount;
+                        Point pt = pointBuffer.points[ptIdx];
+                        avgAlbedo += vec3(pt.mcv_data.r_t, pt.mcv_data.g_t, pt.mcv_data.b_t);
+                        avgNormal += vec3(pt.mcv_data.r_a, pt.mcv_data.g_a, pt.mcv_data.b_a);
+                    }
+                    vec3 albedo = avgAlbedo / float(sampleCount);
+                    float normLen = length(avgNormal);
+                    vec3 visual_normal;
+                    if (normLen > 1e-5) {
+                        visual_normal = avgNormal / normLen;
+                    } else {
+                        Point firstPt = pointBuffer.points[node.pointStart];
+                        vec3 firstNorm = vec3(firstPt.mcv_data.r_a, firstPt.mcv_data.g_a, firstPt.mcv_data.b_a);
+                        visual_normal = (length(firstNorm) > 1e-5) ? normalize(firstNorm) : geo_normal;
+                    }
+
+                    // Material vir do node especifico
+                    CloudMeta meta = metaBuffer.clouds[c];
+                    float specularStrength = meta.specular;
+                    
+                    // Para o chão (tamanho > 19.0), força normal apontando para +Y
+                    if (meta.fullSize > 19.0) {
+                        visual_normal = vec3(0.0, 1.0, 0.0);
+                        geo_normal = vec3(0.0, 1.0, 0.0);
+                        albedo = vec3(0.18);
+                    }
+                    float shininess = meta.shininess;
+                    float ambientStrength = meta.ambient;
+
+                    // Double-sided lighting apenas em superfícies abertas/finas não-vidro (plano, folhas/pétalas)
+                    vec3 viewDir = normalize(rayOrigin - hitPos);
+                    if (meta.doubleSided == 1u && meta.isGlass == 0u && dot(visual_normal, viewDir) < 0.0) {
+                        visual_normal = -visual_normal;
+                    }
+
+                    // Escolhe entre normal suave (PLY) e normal geométrica do cubo (Voxel)
+                    vec3 shading_normal = ((cam.renderFlags & FLAG_SMOOTH_NORMALS) != 0u)
+                        ? visual_normal
+                        : geo_normal;
+
+                    bool multiBounceEnabled = (cam.debugMode == 0u && (cam.renderFlags & FLAG_REFLECTIONS) != 0u);
+                    bool isGlassMaterial = (meta.isGlass == 1u) && multiBounceEnabled;
+
+                    if (cam.debugMode == 2u) {
+                        // Modo 2: Cor Base / Albedo Puro (Unlit)
+                        finalColor = vec4(albedo, 1.0);
+                    } else if (cam.debugMode == 3u) {
+                        // Modo 3: Normais Geométricas dos Voxels (geo_normal)
+                        finalColor = vec4(geo_normal * 0.5 + 0.5, 1.0);
+                    } else if (cam.debugMode == 4u) {
+                        // Modo 4: Normais Suaves da Nuvem (visual_normal)
+                        finalColor = vec4(visual_normal * 0.5 + 0.5, 1.0);
+                    } else if (cam.debugMode == 7u) {
+                        // Modo 7: Células / Octantes da Linear Octree
+                        vec3 cellColor = vec3(
+                            float((itemX * 73u + itemLevel * 17u) & 255u) / 255.0,
+                            float((itemY * 151u + itemLevel * 31u) & 255u) / 255.0,
+                            float((itemZ * 199u + itemLevel * 47u) & 255u) / 255.0
+                        );
+                        cellColor = mix(albedo, cellColor, 0.65);
+                        float faceShade = 0.55 + 0.45 * max(dot(geo_normal, normalize(vec3(0.6, 1.0, 0.8))), 0.2);
+                        // Destaca as arestas do cubo do octante
+                        vec3 localP = abs(hitPos - itemCenter) / inflatedHalfSize;
+                        float edge = max(min(localP.x, localP.y), max(min(localP.y, localP.z), min(localP.x, localP.z)));
+                        float wire = smoothstep(0.88, 0.98, edge);
+                        vec3 octColor = mix(cellColor * faceShade, vec3(0.05), wire * 0.7);
+                        finalColor = vec4(octColor, 1.0);
+                    } else if (cam.debugMode == 8u) {
+                        // Modo 8: Curva de Morton / localidade de memória (Z-Order)
+                        float tMorton = clamp(
+                            float(node.pointStart - meta.pointOffset) / float(max(meta.pointCount, 1u)),
+                            0.0,
+                            1.0
+                        );
+                        // Gradiente espectral contínuo (Azul -> Ciano -> Verde -> Amarelo -> Vermelho)
+                        vec3 mortonCol;
+                        if (tMorton < 0.25) {
+                            mortonCol = mix(vec3(0.10, 0.15, 0.95), vec3(0.0, 0.85, 0.95), tMorton * 4.0);
+                        } else if (tMorton < 0.50) {
+                            mortonCol = mix(vec3(0.0, 0.85, 0.95), vec3(0.15, 0.90, 0.25), (tMorton - 0.25) * 4.0);
+                        } else if (tMorton < 0.75) {
+                            mortonCol = mix(vec3(0.15, 0.90, 0.25), vec3(0.98, 0.85, 0.10), (tMorton - 0.50) * 4.0);
+                        } else {
+                            mortonCol = mix(vec3(0.98, 0.85, 0.10), vec3(0.95, 0.12, 0.10), (tMorton - 0.75) * 4.0);
+                        }
+                        float shade = 0.65 + 0.35 * max(dot(shading_normal, normalize(vec3(0.5, 1.0, 0.8))), 0.0);
+                        finalColor = vec4(mortonCol * shade, 1.0);
+                    } else {
+                        // Modo 0: Iluminação / Path Tracing
+                        vec3 linearAlbedo = (meta.fullSize > 19.0)
+                            ? albedo
+                            : pow(max(albedo, vec3(0.0)), vec3(2.2));
+                        vec3 ambientLight = vec3(ambientStrength);
+                        vec3 totalDiffuse = vec3(0.0);
+                        vec3 totalSpecular = vec3(0.0);
+
+                        uint numLights = lightBuffer.lights.length();
+                        if (numLights > 0) {
+                            bool shadowsEnabled = (cam.renderFlags & FLAG_SHADOWS) != 0u;
+                            bool useSoftShadows = shadowsEnabled && ((cam.renderFlags & FLAG_SOFT_SHADOWS) != 0u);
+                            uint loopCount = useSoftShadows ? 1u : numLights;
+
+                            for (uint li = 0u; li < loopCount; li++) {
+                                uint lightIndex = li;
+                                float energyMult = 1.0;
+
+                                if (useSoftShadows) {
+                                    // Amostragem Estocástica (Monte Carlo): escolhe 1 luz aleatoriamente
+                                    float randLight = rand01(rngState);
+                                    lightIndex = min(uint(randLight * float(numLights)), numLights - 1u);
+                                    energyMult = float(numLights);
+                                }
+
+                                Light light = lightBuffer.lights[lightIndex];
+                                vec3 lightPos = light.position.xyz;
+                                float lightSize = light.position.w;
+                                float lightPower = light.color.w;
+                                vec3 lightColor = (light.color.xyz * lightPower) * energyMult;
+
+                                vec3 lightVec = lightPos - hitPos;
+                                float lightDistance = max(length(lightVec), 1e-4);
+                                vec3 lightDir = lightVec / lightDistance;
+
+                                float falloff = 1.0;
+                                float attenuation = 1.0 / (1.0 + falloff * (lightDistance * lightDistance));
+
+                                float diff = max(dot(shading_normal, lightDir), 0.0);
+                                bool terminatorFix = (cam.renderFlags & FLAG_SHADOW_TERMINATOR_FIX) != 0u;
+                                if (!terminatorFix && (cam.renderFlags & FLAG_SMOOTH_NORMALS) != 0u) {
+                                    if (dot(geo_normal, lightDir) <= 0.0) {
+                                        diff = 0.0;
+                                    }
+                                }
+                                vec3 diffuse = ((cam.renderFlags & FLAG_DIFFUSE) != 0u) ? (diff * lightColor) : vec3(0.0);
+
+                                float spec = 0.0;
+                                vec3 specNormal = (isGlassMaterial && dot(shading_normal, viewDir) < 0.0)
+                                    ? -shading_normal
+                                    : shading_normal;
+                                float specDiff = isGlassMaterial
+                                    ? max(dot(specNormal, lightDir), 0.0)
+                                    : diff;
+                                float specHorizon = isGlassMaterial ? 1.0 : smoothstep(0.0, 0.20, diff);
+                                if (specDiff > 0.0) {
+                                    vec3 halfSum = lightDir + viewDir;
+                                    float halfLen = length(halfSum);
+                                    if (halfLen > 1e-4) {
+                                        vec3 halfVec = halfSum / halfLen;
+                                        spec = pow(max(dot(specNormal, halfVec), 0.0), shininess) * specHorizon;
+                                    }
+                                }
+
+                                if (meta.fullSize > 19.0) {
+                                    spec = 0.0; // Remove fake specular do chão para não confundir com reflexo real
+                                }
+
+                                vec3 specular = ((cam.renderFlags & FLAG_SPECULAR) != 0u)
+                                    ? (specularStrength * spec * lightColor)
+                                    : vec3(0.0);
+
+                                vec3 shadowTarget = useSoftShadows
+                                    ? (lightPos + sampleUniformBall(rngState, lightSize))
+                                    : lightPos;
+
+                                float shadowFactor = 1.0;
+                                if (shadowsEnabled && !isGlassMaterial) {
+                                    if (diff > 0.0) {
+                                        vec3 toTargetFromHit = shadowTarget - hitPos;
+                                        float targetDistFromHit = max(length(toTargetFromHit), 1e-4);
+                                        vec3 shadowDir = toTargetFromHit / targetDistFromHit;
+
+                                        if (dot(shading_normal, shadowDir) <= 0.0) {
+                                            shadowFactor = 0.0;
+                                        } else {
+                                            vec3 shadowRayOrigin;
+                                            if (meta.fullSize > 19.0) {
+                                                shadowRayOrigin = hitPos + vec3(0.0, 0.001, 0.0);
+                                            } else if (terminatorFix) {
+                                                vec3 safeDir = normalize(shading_normal + shadowDir * 1.2);
+                                                shadowRayOrigin = itemCenter + safeDir * (fullSize * 0.95 + 0.0005);
+                                            } else {
+                                                shadowRayOrigin = hitPos + shading_normal * (fullSize * 0.15);
+                                            }
+
+                                            if ((cam.renderFlags & FLAG_SHOW_FLOOR) != 0u
+                                                && meta.fullSize <= 19.0
+                                                && shadowRayOrigin.y > -0.49
+                                                && shadowTarget.y < -0.5) {
+                                                shadowFactor = 0.0;
+                                            } else {
+                                                vec3 toShadowTarget = shadowTarget - shadowRayOrigin;
+                                                float shadowMaxDist = length(toShadowTarget);
+                                                if (shadowMaxDist > 1e-4) {
+                                                    vec3 actualShadowDir = toShadowTarget / shadowMaxDist;
+                                                    vec3 invLightDir = 1.0 / actualShadowDir;
+                                                    bool isShadowed = inShadow(shadowRayOrigin, actualShadowDir, invLightDir, shadowMaxDist);
+                                                    shadowFactor = isShadowed ? 0.0 : 1.0;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        shadowFactor = 0.0;
+                                    }
+                                }
+
+                                totalDiffuse += diffuse * shadowFactor * attenuation;
+                                totalSpecular += specular * shadowFactor * attenuation;
+                            }
+                        }
+
+                        float floorReflect = (multiBounceEnabled && meta.fullSize > 19.0)
+                            ? clamp(specularStrength, 0.0, 1.0)
+                            : 0.0;
+
+                        vec3 result_lp;
+                        if (isGlassMaterial) {
+                            float cosTheta = clamp(abs(dot(-rayDir, shading_normal)), 0.0, 1.0);
+                            float r0 = (1.0 - meta.ior) / (1.0 + meta.ior);
+                            r0 = r0 * r0;
+                            float fresnel = r0 + (1.0 - r0) * pow(1.0 - cosTheta, 3.5);
+                            bool isFrontFace = dot(rayDir, shading_normal) < 0.0;
+                            // Borda de Fresnel + brilho especular do vidro
+                            vec3 rimColor = mix(vec3(0.16, 0.28, 0.48), vec3(0.42, 0.62, 0.90), pow(1.0 - cosTheta, 2.0));
+                            vec3 glassRim = isFrontFace ? (rimColor * fresnel * 0.85) : (rimColor * fresnel * 0.20);
+                            result_lp = totalSpecular * (isFrontFace ? 1.4 : 0.45) + glassRim;
+                        } else if ((cam.renderFlags & FLAG_DIFFUSE) == 0u && (cam.renderFlags & FLAG_SPECULAR) == 0u) {
+                            result_lp = linearAlbedo;
+                        } else {
+                            result_lp = (ambientLight * linearAlbedo) + (totalDiffuse * linearAlbedo) + totalSpecular;
+                            if (floorReflect > 0.0) {
+                                result_lp *= (1.0 - floorReflect);
+                            }
+                        }
+                        finalColor = vec4(result_lp, 1.0);
+                    }
+
+                    hitNormal = shading_normal;
+                    hitPos = rayOrigin + rayDir * closestHit;
+                    // Reflexos multi-bounce de espelho são exclusivos do chão reflexivo (modelos opacos usam Blinn-Phong)
+                    hitSpecularStrength = (multiBounceEnabled && meta.fullSize > 19.0)
+                        ? clamp(specularStrength, 0.0, 1.0)
+                        : 0.0;
+                    hitIsGlass = isGlassMaterial ? 1u : 0u;
+                    hitIor = meta.ior;
+                    hitOpacity = meta.opacity;
+                    hitVoxelSize = fullSize;
+                }
+            }
+            continue;
+        }
+
+        // É NÓ INTERNO? (Verifica os 8 filhos)
+        float quarterSize = itemHalfSize * 0.5;
+        uint nextLevel = itemLevel + 1u;
+
+        uint traversalMask = 0;
+        if (rayDir.x < 0.0) traversalMask |= 1;
+        if (rayDir.y < 0.0) traversalMask |= 2;
+        if (rayDir.z < 0.0) traversalMask |= 4;
+
+        for (int i = 7; i >= 0; i--) {
+          uint idx = uint(i) ^ traversalMask;
+          uint childNodeIdx = node.firstChildIndex + idx;
+          GpuNode childNode = nodeBuffer.nodes[childNodeIdx];
+          if (childNode.pointCount == 0u) {
+            continue;
+          }
+          vec3 childCenter = itemCenter;
+          uint cX = (itemX << 1) | (idx & 1u);
+          uint cY = (itemY << 1) | ((idx >> 1u) & 1u);
+          uint cZ = (itemZ << 1) | ((idx >> 2u) & 1u);
+
+          childCenter.x += ((idx & 1u) != 0u) ? quarterSize : -quarterSize;
+          childCenter.y += ((idx & 2) != 0) ? quarterSize : -quarterSize;
+          childCenter.z += ((idx & 4) != 0) ? quarterSize : -quarterSize;
+
+          float leafInflationFactor = (meta.fullSize > 19.0)
+              ? 0.5
+              : (((cam.renderFlags & FLAG_VOXEL_INFLATION) != 0u) ? 1.0 : 0.0);
+          float inflationMargin = ((childNode.firstChildIndex == 0xFFFFFFFFu) ? quarterSize : leafHalfAtLod) * leafInflationFactor;
+          vec3 childMin = childCenter - quarterSize - inflationMargin - eps;
+          vec3 childMax = childCenter + quarterSize + inflationMargin + eps;
+
+          vec2 hit = intersectAABBFast(rayOrigin, invRayDir, childMin, childMax);
+
+          if(hit.x <= hit.y && hit.y >= 0.0 && hit.x < closestHit) {
+            if(stackPtr < 64) {
+              uint cXY = cX | (cY << 16u);
+              uint cZL = cZ | (nextLevel << 16u);
+              stack[stackPtr++] = StackItem(
+                  childNodeIdx,
+                  cXY,
+                  cZL
+                  );
+            }
+          }
+        }
+
+    }
+    } // Fim do loop for(c)
+
+        if (cam.debugMode == 5u) {
+            // Modo 5: Heatmap de Travessia da Octree
+            float heat = clamp(float(traversalSteps) / 140.0, 0.0, 1.0);
+            vec3 heatColor = mix(vec3(0.02, 0.08, 0.55), vec3(0.0, 0.85, 0.45), clamp(heat * 2.0, 0.0, 1.0));
+            if (heat > 0.5) {
+                heatColor = mix(vec3(0.0, 0.85, 0.45), vec3(1.0, 0.12, 0.02), (heat - 0.5) * 2.0);
+            }
+            finalColor = vec4(heatColor, 1.0);
+        } else if (cam.debugMode == 6u) {
+            // Modo 6: Mapa de Profundidade (Z-Buffer Primário)
+            float dVis = (closestHit < 999998.0) ? clamp(1.0 / (1.0 + closestHit * 0.35), 0.0, 1.0) : 0.0;
+            finalColor = vec4(vec3(dVis), 1.0);
+        }
+
+        if (bounce == 0) {
+            primaryDepth = (closestHit < 999998.0) ? (1.0 / (1.0 + closestHit)) : 0.0;
+            if (closestHit < 999998.0) {
+                primaryHitPos = rayOrigin + rayDir * closestHit;
+                primaryHitValid = true;
+            }
+        }
+
+        if (bounce > 0 && !lastBounceWasGlass && closestHit < 999998.0) {
+            // Decaimento da reflexão pela distância percorrida no raio secundário (apenas para reflexos opacos)
+            float reflectionFade = exp(-closestHit * 0.4); 
+            finalColor.rgb *= reflectionFade;
+        }
+
+        colorAccum += throughput * finalColor.rgb;
+
+        if (closestHit > 999998.0 || (hitSpecularStrength < 0.01 && hitIsGlass == 0)) {
+            break;
+        }
+
+        if (hitIsGlass == 1) {
+            if (glassBonusBounces < 3) {
+                glassBonusBounces++;
+            }
+            bool isInside = dot(rayDir, hitNormal) > 0.0;
+            vec3 normal = isInside ? -hitNormal : hitNormal;
+
+            // Refração dielétrica atenuada para evitar inversão excessiva e TIR na octree discreta
+            float effIor = 1.0 + max(hitIor - 1.0, 0.0) * 0.42;
+            float eta = isInside ? effIor : (1.0 / effIor);
+
+            float cosX = clamp(dot(-rayDir, normal), 0.0, 1.0);
+            float sinX = sqrt(max(1.0 - cosX * cosX, 0.0));
+            if (eta * sinX > 0.98) {
+                eta = 0.98 / max(sinX, 0.001);
+            }
+
+            vec3 refrDir = refract(rayDir, normal, eta);
+            if (length(refrDir) < 0.01) {
+                refrDir = rayDir;
+            }
+
+            float r0 = (1.0 - hitIor) / (1.0 + hitIor);
+            r0 = r0 * r0;
+            float R = r0 + (1.0 - r0) * pow(1.0 - cosX, 3.5);
+
+            vec3 glassTint = mix(vec3(0.86, 0.94, 1.0), vec3(0.96, 0.99, 1.0), clamp(hitOpacity, 0.0, 1.0));
+            float edgeTransmit = isInside ? 0.96 : (1.0 - R * 0.30);
+            throughput *= glassTint * edgeTransmit;
+
+            rayDir = normalize(refrDir);
+            float shellStep = min(hitVoxelSize * 4.0, 0.04);
+            rayOrigin = hitPos + rayDir * shellStep - normal * (shellStep * 0.35);
+            lastBounceWasGlass = true;
+        } else {
+            throughput *= hitSpecularStrength;
+            rayOrigin = hitPos + hitNormal * max(eps, hitVoxelSize * 0.75);
+            rayDir = reflect(rayDir, hitNormal);
+            lastBounceWasGlass = false;
+        }
+        invRayDir = 1.0 / rayDir;
+    } // Fim do loop for(bounce)
+    
+    vec3 currentColor = colorAccum;    
+    vec3 accumulatedColor = currentColor;
+    
+    // TAA: Reprojeção temporal do voxel primário
+    if ((cam.renderFlags & FLAG_TAA) != 0u && cam.debugMode == 0u) {
+        if (primaryHitValid) {
+            ivec2 size = imageSize(outputImage);
+            ivec2 prevPixel;
+            
+            if (cam.frameCount <= 1 || cam.lightMoved == 1) {
+                vec4 prevClipPos = cam.prevViewProj * vec4(primaryHitPos, 1.0);
+                vec2 prevNdc = prevClipPos.xy / prevClipPos.w;
+                vec2 prevUv = prevNdc * 0.5 + 0.5;
+                prevPixel = ivec2(prevUv * vec2(size));
+            } else {
+                prevPixel = pixel_coords;
+            }
+
+            if (prevPixel.x >= 0 && prevPixel.x < size.x && prevPixel.y >= 0 && prevPixel.y < size.y) {
+                vec4 historyData = imageLoad(historyImage, prevPixel);
+                vec3 historyColor = historyData.rgb;
+                
+                if (cam.frameCount <= 1 || cam.lightMoved == 1) {
+                    accumulatedColor = currentColor;
+                } else {
+                    float blendWeight = 1.0 / float(cam.frameCount);
+                    accumulatedColor = mix(historyColor, currentColor, blendWeight);
+                }
+            }
+        } else {
+            // Céu (sem hit)
+            vec4 historyData = imageLoad(historyImage, pixel_coords);
+            vec3 historyColor = historyData.rgb;
+            
+            if (cam.frameCount <= 1 || cam.lightMoved == 1) {
+                accumulatedColor = currentColor;
+            } else {
+                float blendWeight = 1.0 / float(cam.frameCount);
+                accumulatedColor = mix(historyColor, currentColor, blendWeight);
+            }
+        }
+    }
+
+    if (any(isnan(accumulatedColor)) || any(isinf(accumulatedColor))) {
+        accumulatedColor = vec3(0.0);
+    }
+
+    // Escreve o pixel final e a profundidade primária no canal Alpha
+    imageStore(outputImage, pixel_coords, vec4(accumulatedColor, primaryDepth));
+
+
+  // ivec2 pixel_coords = ivec2(gl_GlobalInvocationID.xy);
+  // ivec2 size = imageSize(outputImage);
+  // // vec4 final_color = vec4(1.0, 0.0, 1.0, 1.0);
+  //
+  // if(pixel_coords.x >= size.x || pixel_coords.y >= size.y){
+  //   return;
+  // }
+  //
+  // int square_size = 30;
+  //
+  // bool is_color = ((pixel_coords.x / square_size) + (pixel_coords.y / square_size)) % 2 == 0;
+  //
+  // float r = float(pixel_coords.x) / float(size.x);
+  // float g = float(pixel_coords.y) / float(size.y);
+  // float b = 0.0;
+  //
+  // vec4 color;
+  // if (nodeBuffer.nodes[0].firstChildIndex > 0 ) {
+  // if(is_color){
+  //   color = vec4(r, g, b, 1.0);
+  // } else {
+  //   color = vec4(0.0, 0.0, 0.0, 0.0);
+  // }
+  // } else {
+  //   color = vec4(0.7);
+  // }
+  //
+  // int i = 0;
+  // // debugPrintfEXT("x: %f\ny: %f\nz: %f", pointBuffer.points[i].x, pointBuffer.points[i].y, pointBuffer.points[i].z);
+  //
+  //
+  // imageStore(outputImage, pixel_coords, color);
+
+  // debugPrintfEXT("Coordenadads { x: %f, y: %f}\n",pixel_coords.x, pixel_coords.y);
+
+
+
+  // imageStore(outputImage, pixel_coords, final_color);
+
+}

@@ -1,0 +1,19 @@
+[package]
+name = "point-render-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+point-render-core = { path = "../../crates/point-render-core" }
+point-render-data = { path = "../../crates/point-render-data" }
+winit = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+egui = "0.33.3"
+
+
+[features]
+default = ["wayland"]
+wayland = ["winit/wayland"]
